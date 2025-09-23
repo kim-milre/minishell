@@ -12,40 +12,142 @@
 #include <time.h>
 #include <limits.h>
 
-static int parse(char *line, char *argv[], int maxargs){
+static int tokenize(char *line, char *argv[], int maxargs){
   int argc = 0;
   char *tok = strtok(line, " \t");
-  while(tok && argc < maxargs -1){
+  while(tok && argc < maxargs - 1){
     argv[argc++] = tok;
     tok = strtok(NULL, " \t");
   }
   argv[argc] = NULL;
   return argc;
-
 }
 
-
-void print_permissions(mode_t mode){
-  char perms[11] = "----------";
-
-  if(S_ISDIR(mode)) perms[0] = 'd';
-  if(S_ISLNK(mode)) perms[0] = 'l';
-
-  if(mode & S_IRUSR) perms[1] = 'r';
-  if(mode & S_IWUSR) perms[2] = 'w';
-  if(mode & S_IXUSR) perms[3] = 'x';
-
-  if(mode & S_IRGRP) perms[4] = 'r';
-  if(mode & S_IWGRP) perms[5] = 'w';
-  if(mode & S_IXGRP) perms[6] = 'x';
-
-  if(mode & S_IROTH) perms[7] = 'r';
-  if(mode & S_IWOTH) perms[8] = 'w';
-  if(mode & S_IXOTH) perms[9] = 'x';
-
-  printf("%s ", perms);
+static void run_external(char *argv[]){
+  pid_t pid = fork();
+  if(pid == 0){
+       execvp(argv[0], argv);
+       perror("execvp");
+      _exit(127);
+  }
+  else if(pid > 0){
+    int status;
+    waitpid(pid, &status, 0);
+  }
+  else{
+    perror("fork");
+  }
 }
 
+static int split_pipeline(char *line, char *seg[], int maxseg){
+  int n = 0;
+  char *start = line;
+  while(n < maxseg - 1){
+    char *bar = strstr(start, " | ");
+    if(!bar)
+      break;
+    *bar = '\0';
+    seg[n++] = start;
+    start = bar + 3;
+  }
+  seg[n++] = start;
+  seg[n] = NULL;
+  return n;
+}
+
+static void run_pipeline(char *line){
+  char *seg[4];
+  int nseg = split_pipeline(line, seg, 4);
+
+  if(nseg == 1){
+    char *argv[MAXARGS];
+    tokenize(seg[0], argv, MAXARGS);
+    if(argv[0]){
+      run_external(argv);
+      return;
+    }
+  }
+  
+  char *argvs[3][MAXARGS];
+  for(int i = 0; i < nseg; i++){
+    tokenize(seg[i], argvs[i], MAXARGS);
+  }
+
+  int p[2][2];
+  for(int i = 0; i < nseg - 1; i++){
+    if(pipe(p[i]) == -1){
+      perror("pipe");
+      for(int j = 0; j < nseg - 1; j ++){
+        close(p[j][0]);
+        close(p[j][1]);
+        return;
+      }
+    }
+  }
+  pid_t kids[3];
+
+  /* 첫 번째: stdout → p[0][1] */
+  kids[0] = fork();
+  if (kids[0] == 0){
+    if (dup2(p[0][1], STDOUT_FILENO) == -1){ perror("dup2"); _exit(127); }
+    close(p[0][0]); close(p[0][1]);
+    if (nseg == 3){ close(p[1][0]); close(p[1][1]); }
+    execvp(argvs[0][0], argvs[0]);
+    perror("execvp");
+    _exit(127);
+  } else if (kids[0] < 0){
+    perror("fork");
+  }
+
+  if (nseg == 2){
+    /* 두 번째: stdin ← p[0][0] */
+    kids[1] = fork();
+    if (kids[1] == 0){
+      if (dup2(p[0][0], STDIN_FILENO) == -1){ perror("dup2"); _exit(127); }
+      close(p[0][0]); close(p[0][1]);
+      execvp(argvs[1][0], argvs[1]);
+      perror("execvp");
+      _exit(127);
+    }
+    /* 부모는 파이프 닫고 두 자식 wait */
+    close(p[0][0]); close(p[0][1]);
+    for (int i = 0; i < 2; i++){
+      if (kids[i] > 0) waitpid(kids[i], NULL, 0);
+    }
+    return;
+  }
+
+  kids[1] = fork();
+  if (kids[1] == 0){
+    if (dup2(p[0][0], STDIN_FILENO)  == -1){ perror("dup2"); _exit(127); }
+    if (dup2(p[1][1], STDOUT_FILENO) == -1){ perror("dup2"); _exit(127); }
+    close(p[0][0]); close(p[0][1]);
+    close(p[1][0]); close(p[1][1]);
+    execvp(argvs[1][0], argvs[1]);
+    perror("execvp");
+    _exit(127);
+  } else if (kids[1] < 0){
+    perror("fork");
+  }
+
+  kids[2] = fork();
+  if (kids[2] == 0){
+    if (dup2(p[1][0], STDIN_FILENO) == -1){ perror("dup2"); _exit(127); }
+    close(p[0][0]); close(p[0][1]);
+    close(p[1][0]); close(p[1][1]);
+    execvp(argvs[2][0], argvs[2]);
+    perror("execvp");
+    _exit(127);
+  } else if (kids[2] < 0){
+    perror("fork");
+  }
+
+  close(p[0][0]); close(p[0][1]);
+  close(p[1][0]); close(p[1][1]);
+  for (int i = 0; i < 3; i++){
+    if (kids[i] > 0) waitpid(kids[i], NULL, 0);
+  }
+}
 
 int main(void){
   char *line=NULL; 
@@ -61,22 +163,24 @@ int main(void){
       break;
 
     char *argv[MAXARGS];
+
+    char *copy_for_pipe = strdup(line);
+    if (!copy_for_pipe){ perror("strdup"); continue; }
+    if (strstr(copy_for_pipe, " | ") != NULL){
+      run_pipeline(copy_for_pipe);
+      free(copy_for_pipe);
+      continue;
+    }
+    free(copy_for_pipe);
+
     char *copy = strdup(line);
-    int argc = parse(copy, argv, MAXARGS);
+    int argc = tokenize(copy, argv, MAXARGS);
     if(argc == 0){
       free(copy);
       continue;
     }
-
-    else if(strcmp(argv[0], "pwd") == 0){
-      char cwd[PATH_MAX];
-      if(getcwd(cwd, sizeof(cwd)) != NULL)
-        printf("%s\n", cwd);
-      else
-        perror("getcwd error");
-    }
-
-    else if(strcmp(argv[0], "cd") == 0){
+	
+    if(strcmp(argv[0], "cd") == 0){
       if(argc == 2 && strcmp(argv[1], "~") == 0){
         const char *target = getenv("HOME");
         if(!target) 
@@ -91,78 +195,25 @@ int main(void){
       continue;
     }
 
-    else if(strcmp(argv[0], "ls") == 0){
-      int opt_a = 0, opt_l = 0;
-
-      for(int i = 0; i < argc; i++){
-        if(argv[i][0] == '-'){
-          if(strchr(argv[i], 'a')) opt_a =1;
-          if(strchr(argv[i], 'l')) opt_l =1;
-        }
-      }
-
-
-      DIR *dir = opendir(".");
-      if(!dir){
-        perror("fail to ls");
-        free(copy);
-        continue;
-      }
-      struct dirent *entry;
-      while((entry = readdir(dir)) != NULL){
-        if(!opt_a && entry->d_name[0] == '.') continue;
-
-        if(opt_l){
-          struct stat st;
-          if(stat(entry->d_name, &st) == -1){
-            perror("stat");
-            continue;
-          }
-
-          print_permissions(st.st_mode);
-          printf("%2ld\t", (long)st.st_nlink);
-
-          struct passwd *pw = getpwuid(st.st_uid);
-          struct group *gr = getgrgid(st.st_gid);
-          printf("%s\t%s\t", pw->pw_name, gr->gr_name);
-
-          printf("%5ld\t", (long)st.st_size);
-
-          char timebuf[64];
-          strftime(timebuf, sizeof(timebuf), "%b%d %H:%M", localtime(&st.st_mtime));
-          printf("%s\t", timebuf);
-
-          printf("%s\n", entry->d_name);
-        }    
-        else{
-          printf("%s \n", entry->d_name);
-        }
-      }
-      closedir(dir);
-      free(copy);
-      continue;
+    else if(strcmp(argv[0], "|") == 0){
 
     }
 
-    else if(strcmp(argv[0], "cat") == 0){
-      pid_t pid = fork();
-      if(pid == 0){
-        execvp(argv[0], argv);
-        perror("execvp error");
-        _exit(127);
-      }
-      else if(pid > 0){
-        int status;
-        waitpid(pid, &status, 0);
-      }
-      else{
-        perror("fork error");
-      }
+    else if(strcmp(argv[0], "alias") == 0){
+
+    }
+
+    else if(strcmp(argv[0], "pwd") == 0 ||
+            strcmp(argv[0], "cat") == 0 ||
+            strcmp(argv[0], "ls") == 0 ||
+            strcmp(argv[0], "grep") == 0 || 
+            strcmp(argv[0], "echo") == 0 || 
+            strcmp(argv[0], "wc") == 0){
+      run_external(argv);
       free(copy);
       continue;
     }
-  
-  }
   free(line);
   return 0;
+  }
 }
