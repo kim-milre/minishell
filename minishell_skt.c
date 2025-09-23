@@ -68,7 +68,7 @@ int main(void){
       continue;
     }
 
-    if(strcmp(argv[0], "pwd") == 0){
+    else if(strcmp(argv[0], "pwd") == 0){
       char cwd[PATH_MAX];
       if(getcwd(cwd, sizeof(cwd)) != NULL)
         printf("%s\n", cwd);
@@ -76,12 +76,12 @@ int main(void){
         perror("getcwd error");
     }
 
-    if(strcmp(argv[0], "cd") == 0){
+    else if(strcmp(argv[0], "cd") == 0){
       if(argc == 2 && strcmp(argv[1], "~") == 0){
-        const char *home = getenv("HOME");
-        if(!home)
-          home = "/";
-        if(chdir(home) < 0)
+        const char *target = getenv("HOME");
+        if(!target) 
+          target = "/";
+        if(chdir(target) < 0)
           perror("cd: No such file or directory");
       }
       else if(argc == 2){
@@ -91,7 +91,7 @@ int main(void){
       continue;
     }
 
-    if(strcmp(argv[0], "ls") == 0){
+    else if(strcmp(argv[0], "ls") == 0){
       int opt_a = 0, opt_l = 0;
 
       for(int i = 0; i < argc; i++){
@@ -138,12 +138,28 @@ int main(void){
           printf("%s \n", entry->d_name);
         }
       }
-
-      
       closedir(dir);
       free(copy);
       continue;
 
+    }
+
+    else if(strcmp(argv[0], "cat") == 0){
+      pid_t pid = fork();
+      if(pid == 0){
+        execvp(argv[0], argv);
+        perror("execvp error");
+        _exit(127);
+      }
+      else if(pid > 0){
+        int status;
+        waitpid(pid, &status, 0);
+      }
+      else{
+        perror("fork error");
+      }
+      free(copy);
+      continue;
     }
   
   }
